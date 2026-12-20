@@ -1,0 +1,102 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { createDatabasePool, withUserTransaction } from './pool.mjs';
+import { Repositories } from './repositories.mjs';
+import { readFile } from 'node:fs/promises';
+
+try {
+  const envText=await readFile(new URL('../../.env',import.meta.url),'utf8');
+  for(const line of envText.split(/\r?\n/)){const match=line.match(/^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*?)\s*$/);if(match&&process.env[match[1]]===undefined)process.env[match[1]]=match[2].replace(/^(['"])(.*)\1$/,'$2');}
+} catch { /* use process environment */ }
+
+const testEnv={...process.env,DATABASE_URL:process.env.TEST_DATABASE_URL||process.env.DATABASE_URL};
+const enabled=Boolean(testEnv.DATABASE_URL);
+test('PostgreSQL integration: migrations, registration, sessions and RLS isolation', {skip:!enabled&&'DATABASE_URL is not configured'}, async(t)=>{
+  const pool=await createDatabasePool(testEnv);
+  const role=(await pool.query('SELECT current_user, rolsuper, rolbypassrls FROM pg_roles WHERE rolname=current_user')).rows[0];
+  assert.equal(role.rolsuper,false,'Integration tests must use a non-superuser database role.');
+  assert.equal(role.rolbypassrls,false,'Integration role must not bypass row-level security.');
+  const {rows}=await pool.query("SELECT to_regclass('public.financial_transaction') AS transactions,to_regclass('public.sync_job') AS jobs");
+  assert.ok(rows[0].transactions); assert.ok(rows[0].jobs);
+  const investmentSchema=await pool.query("SELECT to_regclass('public.investment_lot') AS lots,to_regclass('public.investment_lot_disposal') AS disposals,to_regclass('public.investment_fixed_income_terms') AS fixed_terms");
+  assert.ok(investmentSchema.rows[0].lots,'Run migrations before PostgreSQL investment accounting tests.');assert.ok(investmentSchema.rows[0].disposals);assert.ok(investmentSchema.rows[0].fixed_terms);
+  const repo=new Repositories(pool);
+  const suffix=`${Date.now()}-${Math.random().toString(16).slice(2)}`;
+  const one=await repo.register(`phase4-one-${suffix}@example.test`,'correct horse battery staple');
+  const two=await repo.register(`phase4-two-${suffix}@example.test`,'another correct battery staple');
+  t.after(async()=>{try{await pool.query('DELETE FROM app_user WHERE id = ANY($1::uuid[])',[[one.id,two.id]]);}finally{await pool.end();}});
+  const session=await repo.login(one.email,'correct horse battery staple');
+  assert.equal((await repo.authenticate(session.token)).id,one.id);
+  const manual=await repo.createManualAccount(one.id,{name:'API test checking',type:'checking',currency:'USD',balance:42.5,institutionName:'Example Credit Union'});
+  assert.equal((await repo.getAccount(two.id,manual.id)),null,'Account identifiers cannot cross user boundaries.');
+  const manualTransaction=await repo.createManualTransaction(one.id,{accountId:manual.id,date:'2026-01-04',description:'Manual test transaction',amount:5.25,direction:'expense',currency:'USD',category:'Dining'});
+  assert.ok(manualTransaction);
+  assert.equal((await repo.listTransactions(one.id,{accountId:manual.id,category:'Dining'})).length,1);
+  assert.equal((await repo.listTransactions(two.id,{accountId:manual.id})).length,0);
+  const edited=await repo.updateManualTransaction(one.id,manualTransaction.id,{accountId:manual.id,date:'2026-01-05',description:'Edited manual transaction',amount:7,direction:'expense',currency:'USD',category:'Groceries'});
+  assert.equal(edited.category,'Groceries');
+  assert.equal(await repo.deleteManualTransaction(two.id,manualTransaction.id),false);
+  assert.equal(await repo.deleteManualTransaction(one.id,manualTransaction.id),true);
+  await repo.updateManualAccount(one.id,manual.id,{name:'Edited checking',type:'checking',currency:'USD',balance:50,institutionName:'Example Credit Union'});
+  assert.equal((await repo.listAccounts(one.id)).some(a=>a.id===manual.id&&a.name==='Edited checking'),true);
+  assert.equal(await repo.deleteManualAccount(two.id,manual.id),false);
+  assert.equal(await repo.deleteManualAccount(one.id,manual.id),true);
+  const portfolio=await repo.createInvestmentPortfolio(one.id,{name:'Accounting tests',currency:'USD'});
+  assert.equal((await repo.listInvestmentPortfolios(two.id)).length,0);
+  const equityInput={portfolioId:portfolio.id,type:'purchase',symbol:'FIFO',securityName:'FIFO Test Co',assetType:'stock',exchange:'NASDAQ',currency:'USD',date:'2026-01-10',quantity:'10',unitPrice:'10',fees:'2',idempotencyKey:`purchase-a-${suffix}`};
+  const first=await repo.addInvestmentTransaction(one.id,equityInput);
+  const second=await repo.addInvestmentTransaction(one.id,{...equityInput,date:'2026-02-10',quantity:'10',unitPrice:'20',fees:'4',idempotencyKey:`purchase-b-${suffix}`});
+  await assert.rejects(repo.addInvestmentTransaction(one.id,equityInput),error=>error.code==='23505','A repeated idempotency key cannot create a duplicate purchase.');
+  const sale=await repo.addInvestmentTransaction(one.id,{...equityInput,type:'sale',date:'2026-03-10',quantity:'12',unitPrice:'30',fees:'6',idempotencyKey:`sale-a-${suffix}`});
+  assert.equal(Number(sale.gross_amount),360);assert.equal(Number(sale.net_proceeds),354);assert.equal(Number(sale.cost_basis),142.8);assert.equal(Number(sale.realized_gain_loss),211.2);
+  const saleLots=await withUserTransaction(pool,one.id,async db=>(await db.query('SELECT l.acquired_date,d.quantity,d.cost_basis,d.gross_proceeds,d.selling_fees,d.realized_gain_loss FROM investment_lot_disposal d JOIN investment_lot l ON l.id=d.lot_id WHERE d.user_id=$1 AND d.sale_transaction_id=$2 ORDER BY l.acquired_date',[one.id,sale.id])).rows);
+  assert.equal(saleLots.length,2);assert.equal(Number(saleLots[0].quantity),10);assert.equal(Number(saleLots[0].cost_basis),102);assert.equal(Number(saleLots[1].quantity),2);assert.equal(Number(saleLots[1].cost_basis),40.8);
+  const partial=await repo.addInvestmentTransaction(one.id,{...equityInput,type:'sale',date:'2026-03-11',quantity:'1',unitPrice:'40',fees:'1',idempotencyKey:`sale-b-${suffix}`});assert.equal(Number(partial.cost_basis),20.4);assert.equal(Number(partial.realized_gain_loss),18.6);
+  await assert.rejects(repo.addInvestmentTransaction(one.id,{...equityInput,type:'sale',quantity:'100',unitPrice:'10',fees:'0',idempotencyKey:`sale-too-many-${suffix}`}),/Sale quantity exceeds recorded holdings/);
+  await assert.rejects(repo.deleteInvestmentTransaction(one.id,first.id),/purchase with sold units cannot be deleted/);
+  const dividend=await repo.addInvestmentIncome(one.id,{portfolioId:portfolio.id,securityId:first.security_id,category:'stock_dividend',date:'2026-03-15',amount:'15',fees:'0.5',withholdingTax:'2',currency:'USD',idempotencyKey:`dividend-${suffix}`});assert.equal(Number(dividend.net_proceeds),12.5);
+  assert.equal((await repo.listTransactions(one.id)).length,0,'Investment income remains separate from bank cash-flow transactions, avoiding automatic double counting.');
+  const bond=await repo.addInvestmentTransaction(one.id,{...equityInput,type:'purchase',symbol:'BOND',securityName:'Bond Test',assetType:'bond',exchange:'OTC',date:'2026-01-01',quantity:'2',unitPrice:'1000',fees:'2',idempotencyKey:`bond-purchase-${suffix}`});
+  await repo.createFixedIncomeTerms(one.id,{securityId:bond.security_id,instrumentType:'government_bond',issuer:'Test Treasury',principal:'2000',purchasePrice:'2002',couponRate:'5',couponFrequency:'semiannual',issueDate:'2026-01-01',maturityDate:'2028-01-01',currency:'USD',interestConvention:'actual_365',payments:[{date:'2026-07-01',amount:'50',currency:'USD',type:'coupon'}]});
+  const coupon=await repo.addInvestmentIncome(one.id,{portfolioId:portfolio.id,securityId:bond.security_id,category:'bond_coupon',date:'2026-07-01',amount:'50',fees:'0.5',withholdingTax:'3',currency:'USD',idempotencyKey:`coupon-${suffix}`});assert.equal(Number(coupon.net_proceeds),46.5);
+  const tbill=await repo.addInvestmentTransaction(one.id,{...equityInput,type:'purchase',symbol:'TBILL',securityName:'Treasury bill',assetType:'treasury_bill',exchange:'OTC',date:'2026-01-01',quantity:'10000',unitPrice:'0.98',fees:'0',idempotencyKey:`tbill-purchase-${suffix}`});
+  await repo.createFixedIncomeTerms(one.id,{securityId:tbill.security_id,instrumentType:'treasury_bill',issuer:'Test Treasury',principal:'10000',purchasePrice:'9800',couponRate:null,couponFrequency:'at_maturity',issueDate:'2026-01-01',maturityDate:'2026-06-30',currency:'USD',interestConvention:'discount_yield',payments:[{date:'2026-06-30',amount:'10000',currency:'USD',type:'maturity'}]});
+  const maturity=await repo.addInvestmentTransaction(one.id,{portfolioId:portfolio.id,securityId:tbill.security_id,type:'maturity',date:'2026-06-30',quantity:'10000',unitPrice:'0',fees:'0',amount:'10000',withholdingTax:'0',currency:'USD',idempotencyKey:`tbill-maturity-${suffix}`});assert.equal(Number(maturity.principal_return),9800);assert.equal(Number(maturity.income_amount),200);assert.equal(Number(maturity.realized_gain_loss),0);
+  const splitHolding=await repo.addInvestmentTransaction(one.id,{...equityInput,type:'purchase',symbol:'SPLIT',securityName:'Split Test Co',date:'2026-02-01',quantity:'10',unitPrice:'5',fees:'0',idempotencyKey:`split-purchase-${suffix}`});
+  const lots=await repo.listInvestmentLots(one.id,portfolio.id);assert.equal(lots.some(l=>l.security_id===first.security_id&&Number(l.remaining_quantity)===7&&Number(l.remaining_cost_basis)===142.8),true);
+  const actionInput={portfolioId:portfolio.id,securityId:splitHolding.security_id,idempotencyKey:`split-${suffix}`,type:'stock_split',date:'2026-07-02',multiplier:'2'};
+  await repo.createCorporateAction(one.id,actionInput);await assert.rejects(repo.createCorporateAction(one.id,actionInput),error=>error.code==='23505');
+  await assert.rejects(repo.createCorporateAction(one.id,{...actionInput,securityId:first.security_id,idempotencyKey:`split-disposed-${suffix}`}),/prior disposals/);
+  const splitLots=await repo.listInvestmentLots(one.id,portfolio.id);assert.equal(splitLots.some(l=>l.security_id===splitHolding.security_id&&Number(l.remaining_quantity)===20&&Number(l.remaining_cost_basis)===50),true);
+  assert.equal((await repo.listInvestmentRealizedGains(one.id,portfolio.id)).length,2);assert.equal((await repo.listInvestmentIncome(one.id,portfolio.id)).length,3);
+  assert.equal((await repo.listInvestmentLots(two.id,portfolio.id)).length,0);
+  await assert.rejects(repo.addInvestmentTransaction(one.id,{...equityInput,type:'purchase',currency:'NGN',idempotencyKey:`wrong-currency-${suffix}`}),/Transaction currency must match the portfolio/);
+  assert.equal(await repo.createCorporateAction(two.id,actionInput),null);
+  const {connectionId,transactionId}=await withUserTransaction(pool,one.id,async db=>{
+    const inserted=await db.query("INSERT INTO financial_connection(user_id,provider,provider_connection_id,encrypted_secret) VALUES($1,'plaid',$2,'test-envelope') RETURNING id",[one.id,`integration-${suffix}`]);
+    const account=await db.query("INSERT INTO financial_account(user_id,connection_id,provider_account_id,name,currency) VALUES($1,$2,$3,'Integration checking','USD') RETURNING id",[one.id,inserted.rows[0].id,`account-${suffix}`]);
+    await db.query("INSERT INTO financial_account(user_id,connection_id,provider_account_id,name,currency) VALUES($1,$2,$3,'Integration savings','USD')",[one.id,inserted.rows[0].id,`savings-${suffix}`]);
+    const transaction=await db.query("INSERT INTO financial_transaction(user_id,account_id,provider_transaction_id,transaction_date,description,amount,direction,currency) VALUES($1,$2,$3,'2026-01-02','Integration transaction',12.34,'expense','USD') RETURNING id",[one.id,account.rows[0].id,`transaction-${suffix}`]);
+    const visibleAccounts=await db.query('SELECT id FROM financial_account WHERE user_id=$1 AND connection_id=$2',[one.id,inserted.rows[0].id]);
+    assert.equal(visibleAccounts.rowCount,2,'One provider connection must support multiple accounts.');
+    const visible=await db.query('SELECT id FROM financial_connection WHERE user_id=$1',[one.id]);
+    assert.equal(visible.rowCount,1);
+    return {connectionId:inserted.rows[0].id,transactionId:transaction.rows[0].id};
+  });
+  await withUserTransaction(pool,two.id,async db=>{
+    const denied=await db.query('SELECT id FROM financial_connection WHERE id=$1',[connectionId]);
+    assert.equal(denied.rowCount,0,'A second user must not see the first user connection.');
+    const transactionDenied=await db.query('SELECT id FROM financial_transaction WHERE id=$1',[transactionId]);
+    assert.equal(transactionDenied.rowCount,0,'A second user must not see the first user transaction.');
+    const accountsDenied=await db.query('SELECT id FROM financial_account WHERE connection_id=$1',[connectionId]);
+    assert.equal(accountsDenied.rowCount,0,'A second user must not see any of the first user linked accounts.');
+  });
+  await withUserTransaction(pool,one.id,async db=>{
+    const denied=await db.query('SELECT id FROM financial_account WHERE user_id=$1',[two.id]);
+    assert.equal(denied.rowCount,0);
+  });
+  const afterRelease=await pool.query('SELECT id FROM financial_connection WHERE id=$1',[connectionId]);
+  assert.equal(afterRelease.rowCount,0,'User context must not leak from a committed transaction into a reused pool connection.');
+  await repo.logout(session.token);
+  assert.equal(await repo.authenticate(session.token),null);
+});

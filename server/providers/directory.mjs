@@ -1,0 +1,10 @@
+export function normalizeInstitutionName(name){return String(name||'').normalize('NFKD').replace(/[\u0300-\u036f]/g,'').toLowerCase().replace(/\b(plc|limited|ltd|incorporated|inc|corporation|corp|s\.?a\.?|n\.?a\.?)\b/g,' ').replace(/[^a-z0-9]+/g,' ').trim().replace(/\s+/g,' ');}
+
+export function groupDuplicateInstitutions(institutions){const groups=new Map();for(const i of institutions){const normalizedName=normalizeInstitutionName(i.name);const key=`${(i.countryCodes||[]).join(',')}|${normalizedName}`;const current=groups.get(key);if(current){current.providers.push({id:i.provider,institutionId:i.providerInstitutionId,connectable:Boolean(i.connectable),availability:i.connectionAvailability||'DIRECTORY_LISTED',capabilities:i.capabilities||[]});current.logos[i.provider]=i.logo||null;if(i.connectable&&!current.connectableProviders.includes(i.provider))current.connectableProviders.push(i.provider);}else groups.set(key,{key,id:key,normalizedName,name:i.name,countryCodes:i.countryCodes||[],logo:i.logo||null,logos:{[i.provider]:i.logo||null},provider:i.provider,directoryListed:true,connectableProviders:i.connectable?[i.provider]:[],providers:[{id:i.provider,institutionId:i.providerInstitutionId,connectable:Boolean(i.connectable),availability:i.connectionAvailability||'DIRECTORY_LISTED',capabilities:i.capabilities||[]}]});}return [...groups.values()].map(({key,...g})=>g).sort((a,b)=>a.name.localeCompare(b.name));}
+
+export class InstitutionDirectoryCache {
+  constructor({ttlMs=6*60*60*1000,maxEntries=1500}={}){this.ttlMs=ttlMs;this.maxEntries=maxEntries;this.rows=new Map();}
+  get(key,now=Date.now()){const row=this.rows.get(key);if(!row)return null;if(now-row.cachedAt>this.ttlMs)return {...row.data,cached:true,stale:true};return {...row.data,cached:true,stale:false};}
+  set(key,data,now=Date.now()){this.rows.delete(key);this.rows.set(key,{cachedAt:now,data});while(this.rows.size>this.maxEntries)this.rows.delete(this.rows.keys().next().value);}
+  fresh(key,now=Date.now()){const row=this.rows.get(key);return row&&now-row.cachedAt<=this.ttlMs?this.get(key,now):null;}
+}

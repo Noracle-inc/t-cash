@@ -1,0 +1,6 @@
+import { createCipheriv, createDecipheriv, randomBytes } from 'node:crypto';
+
+const VERSION='v1';
+export function parseEncryptionKey(value){if(!value)throw new Error('DATA_ENCRYPTION_KEY is required for encrypted credentials.');const key=Buffer.from(value,'base64');if(key.length!==32)throw new Error('DATA_ENCRYPTION_KEY must be a base64-encoded 32-byte key.');return key;}
+export function encryptSecret(plaintext,key){if(typeof plaintext!=='string'||!plaintext)throw new TypeError('A non-empty secret is required.');const iv=randomBytes(12);const cipher=createCipheriv('aes-256-gcm',key,iv);const ciphertext=Buffer.concat([cipher.update(plaintext,'utf8'),cipher.final()]);const tag=cipher.getAuthTag();return [VERSION,iv.toString('base64url'),tag.toString('base64url'),ciphertext.toString('base64url')].join('.');}
+export function decryptSecret(envelope,key){const [version,ivText,tagText,cipherText,...extra]=String(envelope).split('.');if(version!==VERSION||!ivText||!tagText||!cipherText||extra.length)throw new Error('Invalid encrypted secret envelope.');const decipher=createDecipheriv('aes-256-gcm',key,Buffer.from(ivText,'base64url'));decipher.setAuthTag(Buffer.from(tagText,'base64url'));return Buffer.concat([decipher.update(Buffer.from(cipherText,'base64url')),decipher.final()]).toString('utf8');}

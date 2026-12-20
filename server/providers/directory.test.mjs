@@ -1,0 +1,7 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { groupDuplicateInstitutions, InstitutionDirectoryCache, normalizeInstitutionName } from './directory.mjs';
+
+test('normalizes bank name legal suffixes without changing provider coverage',()=>{assert.equal(normalizeInstitutionName('  Access Bank Plc. '),'access bank');});
+test('groups duplicate names across providers but preserves connectability per provider',()=>{const grouped=groupDuplicateInstitutions([{provider:'plaid',providerInstitutionId:'p1',name:'Example Bank PLC',countryCodes:['GB'],logo:'https://logo/p.png',connectable:true,capabilities:['accounts','transactions']},{provider:'truelayer',providerInstitutionId:'tl1',name:'Example Bank',countryCodes:['GB'],logo:null,connectable:false,capabilities:['accounts','transactions']}]);assert.equal(grouped.length,1);assert.deepEqual(grouped[0].connectableProviders,['plaid']);assert.equal(grouped[0].providers.length,2);assert.equal(grouped[0].directoryListed,true);});
+test('directory cache returns fresh rows and exposes stale data for outage fallback',()=>{const cache=new InstitutionDirectoryCache({ttlMs:100,maxEntries:1});cache.set('GB:plaid',{institutions:[{name:'Bank'}]},1000);assert.equal(cache.fresh('GB:plaid',1050).stale,false);assert.equal(cache.fresh('GB:plaid',1200),null);assert.equal(cache.get('GB:plaid',1200).stale,true);cache.set('US:plaid',{},1300);assert.equal(cache.get('GB:plaid',1300),null);});
